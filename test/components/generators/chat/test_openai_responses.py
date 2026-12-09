@@ -521,6 +521,154 @@ class TestRun:
         # ...while the payload actually sent to the API still carries additionalProperties=False.
         assert api_args["tools"][0]["parameters"]["additionalProperties"] is False
 
+    def test_prepare_api_call_strict_nested_tool(self) -> None:
+        parameters = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "address": {"type": "object", "properties": {"street": {"type": "string"}, "city": {"type": "string"}}},
+                "tags": {"type": "array", "items": {"type": "object", "properties": {"key": {"type": "string"}}}},
+                "contact": {
+                    "anyOf": [{"type": "null"}, {"type": "object", "properties": {"email": {"type": "string"}}}]
+                },
+                "profile": {"$ref": "#/$defs/Profile"},
+            },
+            "$defs": {"Profile": {"type": "object", "properties": {"bio": {"type": "string"}}}},
+            "required": ["name"],
+        }
+        tool = Tool(
+            name="create_person",
+            description="Create a person record",
+            parameters=parameters,
+            function=lambda name, address, tags, contact, profile: name,
+        )
+
+        generator = OpenAIResponsesChatGenerator(api_key=Secret.from_token("test-api-key"), tools_strict=True)
+        api_args = generator._prepare_api_call(messages=[ChatMessage.from_user("hi")], tools=[tool])
+
+        assert api_args["tools"] == [
+            {
+                "type": "function",
+                "name": "create_person",
+                "description": "Create a person record",
+                "strict": True,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "address": {
+                            "type": "object",
+                            "properties": {"street": {"type": "string"}, "city": {"type": "string"}},
+                            "additionalProperties": False,
+                            "required": ["street", "city"],
+                        },
+                        "tags": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {"key": {"type": "string"}},
+                                "additionalProperties": False,
+                                "required": ["key"],
+                            },
+                        },
+                        "contact": {
+                            "anyOf": [
+                                {"type": "null"},
+                                {
+                                    "type": "object",
+                                    "properties": {"email": {"type": "string"}},
+                                    "additionalProperties": False,
+                                    "required": ["email"],
+                                },
+                            ]
+                        },
+                        "profile": {"$ref": "#/$defs/Profile"},
+                    },
+                    "$defs": {
+                        "Profile": {
+                            "type": "object",
+                            "properties": {"bio": {"type": "string"}},
+                            "additionalProperties": False,
+                            "required": ["bio"],
+                        }
+                    },
+                    "required": ["name", "address", "tags", "contact", "profile"],
+                    "additionalProperties": False,
+                },
+            }
+        ]
+        # The original schema must not be mutated at any nesting level.
+        assert tool.parameters["required"] == ["name"]
+        assert "additionalProperties" not in tool.parameters
+        assert "additionalProperties" not in tool.parameters["properties"]["address"]
+        assert "additionalProperties" not in tool.parameters["$defs"]["Profile"]
+
+    def test_prepare_api_call_tools_strict_runtime_override(self) -> None:
+        nested_tool = Tool(
+            name="create_person",
+            description="Create a person record",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "address": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+                "required": ["name"],
+            },
+            function=lambda name, address=None: name,
+        )
+
+        # Runtime tools_strict=True overrides init tools_strict=False
+        generator = OpenAIResponsesChatGenerator(api_key=Secret.from_token("test-api-key"), tools_strict=False)
+        strict_args = generator._prepare_api_call(
+            messages=[ChatMessage.from_user("hi")], tools=[nested_tool], tools_strict=True
+        )
+        assert strict_args["tools"] == [
+            {
+                "type": "function",
+                "name": "create_person",
+                "description": "Create a person record",
+                "strict": True,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "address": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "additionalProperties": False,
+                            "required": ["city"],
+                        },
+                    },
+                    "required": ["name", "address"],
+                    "additionalProperties": False,
+                },
+            }
+        ]
+
+        # Runtime tools_strict=False overrides init tools_strict=True
+        strict_generator = OpenAIResponsesChatGenerator(api_key=Secret.from_token("test-api-key"), tools_strict=True)
+        non_strict_args = strict_generator._prepare_api_call(
+            messages=[ChatMessage.from_user("hi")], tools=[nested_tool], tools_strict=False
+        )
+        assert non_strict_args["tools"] == [
+            {
+                "type": "function",
+                "name": "create_person",
+                "description": "Create a person record",
+                "strict": False,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "address": {"type": "object", "properties": {"city": {"type": "string"}}},
+                    },
+                    "required": ["name"],
+                    "additionalProperties": False,
+                },
+            }
+        ]
+
     def test_run_with_wrong_model(self) -> None:
 
         mock_client = MagicMock()

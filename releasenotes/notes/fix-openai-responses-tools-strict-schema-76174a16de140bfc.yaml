@@ -1,0 +1,4 @@
+---
+fixes:
+  - |
+    Fixed ``tools_strict=True`` in ``OpenAIResponsesChatGenerator`` (and ``AzureOpenAIResponsesChatGenerator``) to recursively apply ``additionalProperties: false`` and ``required`` to nested tool parameter schemas and explicitly set ``strict: true``. Previously only top-level ``additionalProperties: false`` was set, causing OpenAI's strict mode to reject tools with nested objects or optional parameters.

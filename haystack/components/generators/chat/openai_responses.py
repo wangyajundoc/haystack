@@ -18,6 +18,7 @@ from haystack.components.generators.chat._rate_limit_headers import (
     _build_http_client,
     _reset_rate_limit_headers,
 )
+from haystack.components.generators.chat.openai import _make_schema_strict
 from haystack.components.generators.utils import _normalize_messages, _serialize_object
 from haystack.dataclasses import (
     ChatMessage,
@@ -593,12 +594,15 @@ class OpenAIResponsesChatGenerator:
                 _check_duplicate_tool_names(flattened_tools)
                 for t in flattened_tools:
                     function_spec = {**t.tool_spec}
-                    if not tools_strict:
+                    if tools_strict:
+                        function_spec["strict"] = True
+                        function_spec["parameters"] = _make_schema_strict(function_spec["parameters"])
+                    else:
                         function_spec["strict"] = False
-                    # Copy the parameters schema before editing it. tool_spec exposes
-                    # Tool.parameters by reference, so mutating it here would permanently alter
-                    # the user's Tool (and any other generator that shares the same Tool instance).
-                    function_spec["parameters"] = {**function_spec["parameters"], "additionalProperties": False}
+                        # Copy the parameters schema before editing it. tool_spec exposes
+                        # Tool.parameters by reference, so mutating it here would permanently alter
+                        # the user's Tool (and any other generator that shares the same Tool instance).
+                        function_spec["parameters"] = {**function_spec["parameters"], "additionalProperties": False}
                     tool_definitions.append({"type": "function", **function_spec})
 
             openai_tools = {"tools": tool_definitions}
