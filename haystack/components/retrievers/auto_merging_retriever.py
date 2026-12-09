@@ -3,12 +3,76 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections import defaultdict
+from dataclasses import replace
 from typing import Any
 
 from haystack import Document, component, default_from_dict, default_to_dict
 from haystack.document_stores.types import DocumentStore
 from haystack.utils.async_utils import _call_with_async_fallback
 from haystack.utils.misc import _deduplicate_documents
+
+
+def _validate_parent_doc(parent_id: str, parent_docs: list[Document]) -> Document:
+    if len(parent_docs) != 1:
+        raise ValueError(f"Expected 1 parent document with id {parent_id}, found {len(parent_docs)}")
+
+    parent_doc = parent_docs[0]
+    if not parent_doc.meta.get("__children_ids"):
+        raise ValueError(f"Parent document with id {parent_id} does not have any children.")
+
+    return parent_doc
+
+
+def _partition_level_documents(
+    docs_to_merge: list[Document], docs_to_return: list[Document]
+) -> tuple[list[Document], dict[str, list[Document]]]:
+    parent_doc_id_to_child_docs: dict[str, list[Document]] = defaultdict(list)
+    deepest_level = max((doc.meta.get("__level", 0) for doc in docs_to_merge), default=0)
+    pending_docs: list[Document] = []
+
+    for doc in docs_to_merge:
+        # Shorter branches can have shallower leaves whose siblings have not been merged yet.
+        if doc.meta.get("__level", 0) < deepest_level:
+            pending_docs.append(doc)
+        elif doc.meta.get("__parent_id"):  # only docs that have parents
+            parent_doc_id_to_child_docs[doc.meta["__parent_id"]].append(doc)
+        else:
+            docs_to_return.append(doc)  # keep docs that have no parents
+
+    return pending_docs, parent_doc_id_to_child_docs
+
+
+def _apply_parent_merge(
+    *,
+    parent_doc: Document,
+    child_docs: list[Document],
+    threshold: float,
+    rank_by_id: dict[str, int],
+    merged_docs: list[Document],
+    docs_to_return: list[Document],
+) -> None:
+    merge_ratio = len(child_docs) / len(parent_doc.meta["__children_ids"])
+    if merge_ratio <= threshold:
+        docs_to_return.extend(child_docs)
+        return
+
+    child_scores = [doc.score for doc in child_docs if doc.score is not None]
+    if child_scores:
+        parent_doc = replace(parent_doc, score=max(child_scores))
+
+    earliest_child_rank = min(rank_by_id[doc.id] for doc in child_docs)
+    existing_rank = rank_by_id.get(parent_doc.id)
+    rank_by_id[parent_doc.id] = (
+        earliest_child_rank if existing_rank is None else min(existing_rank, earliest_child_rank)
+    )
+    merged_docs.append(parent_doc)
+
+
+def _sort_returned_documents(docs_to_return: list[Document], rank_by_id: dict[str, int]) -> list[Document]:
+    return sorted(
+        docs_to_return,
+        key=lambda doc: (doc.score is None, -(doc.score if doc.score is not None else 0.0), rank_by_id[doc.id]),
+    )
 
 
 @component
@@ -136,7 +200,9 @@ class AutoMergingRetriever:
 
         Recursively groups documents by their parents and merges them if they meet the threshold,
         continuing up the hierarchy until no more merges are possible. Deeper levels are processed
-        first so leaves at different depths can merge with their promoted siblings.
+        first so leaves at different depths can merge with their promoted siblings. Merged parent
+        documents inherit the highest score among their merged children, and the returned list is
+        ordered by descending score (falling back to earliest input position for ties or unscored documents).
 
         :param documents: List of leaf documents that were matched by a retriever. Documents with the same ID are
             counted once, keeping the one with the highest score. Each document must have the `__parent_id`,
@@ -147,51 +213,33 @@ class AutoMergingRetriever:
         """
 
         AutoMergingRetriever._check_valid_documents(documents)
-
-        def _get_parent_doc(parent_id: str) -> Document:
-            parent_docs = self.document_store.filter_documents({"field": "id", "operator": "==", "value": parent_id})
-            if len(parent_docs) != 1:
-                raise ValueError(f"Expected 1 parent document with id {parent_id}, found {len(parent_docs)}")
-
-            parent_doc = parent_docs[0]
-            if not parent_doc.meta.get("__children_ids"):
-                raise ValueError(f"Parent document with id {parent_id} does not have any children.")
-
-            return parent_doc
+        deduped_docs = _deduplicate_documents(documents)
+        rank_by_id = {doc.id: idx for idx, doc in enumerate(deduped_docs)}
 
         def _try_merge_level(docs_to_merge: list[Document], docs_to_return: list[Document]) -> list[Document]:
-            parent_doc_id_to_child_docs: dict[str, list[Document]] = defaultdict(list)  # to group documents by parent
-            deepest_level = max((doc.meta.get("__level", 0) for doc in docs_to_merge), default=0)
-            pending_docs = []
+            pending_docs, parent_doc_id_to_child_docs = _partition_level_documents(docs_to_merge, docs_to_return)
 
-            for doc in docs_to_merge:
-                # Shorter branches can have shallower leaves whose siblings have not been merged yet.
-                if doc.meta.get("__level", 0) < deepest_level:
-                    pending_docs.append(doc)
-                elif doc.meta.get("__parent_id"):  # only docs that have parents
-                    parent_doc_id_to_child_docs[doc.meta["__parent_id"]].append(doc)
-                else:
-                    docs_to_return.append(doc)  # keep docs that have no parents
-
-            # Process each parent group
-            merged_docs = []
+            merged_docs: list[Document] = []
             for parent_doc_id, child_docs in parent_doc_id_to_child_docs.items():
-                parent_doc = _get_parent_doc(parent_doc_id)
-
-                # Calculate merge score
-                score = len(child_docs) / len(parent_doc.meta["__children_ids"])
-                if score > self.threshold:
-                    merged_docs.append(parent_doc)  # Merge into parent
-                else:
-                    docs_to_return.extend(child_docs)  # Keep children separate
+                parent_docs = self.document_store.filter_documents(
+                    {"field": "id", "operator": "==", "value": parent_doc_id}
+                )
+                parent_doc = _validate_parent_doc(parent_doc_id, parent_docs)
+                _apply_parent_merge(
+                    parent_doc=parent_doc,
+                    child_docs=child_docs,
+                    threshold=self.threshold,
+                    rank_by_id=rank_by_id,
+                    merged_docs=merged_docs,
+                    docs_to_return=docs_to_return,
+                )
 
             if not merged_docs and not pending_docs:
-                return docs_to_return
+                return _sort_returned_documents(docs_to_return, rank_by_id)
 
-            # Recursively try to merge the next level
             return _try_merge_level(pending_docs + merged_docs, docs_to_return)
 
-        return {"documents": _try_merge_level(_deduplicate_documents(documents), [])}
+        return {"documents": _try_merge_level(deduped_docs, [])}
 
     @component.output_types(documents=list[Document])
     async def run_async(self, documents: list[Document]) -> dict[str, list[Document]]:
@@ -200,7 +248,9 @@ class AutoMergingRetriever:
 
         Recursively groups documents by their parents and merges them if they meet the threshold,
         continuing up the hierarchy until no more merges are possible. Deeper levels are processed
-        first so leaves at different depths can merge with their promoted siblings.
+        first so leaves at different depths can merge with their promoted siblings. Merged parent
+        documents inherit the highest score among their merged children, and the returned list is
+        ordered by descending score (falling back to earliest input position for ties or unscored documents).
 
         :param documents: List of leaf documents that were matched by a retriever. Documents with the same ID are
             counted once, keeping the one with the highest score. Each document must have the `__parent_id`,
@@ -211,54 +261,36 @@ class AutoMergingRetriever:
         """
 
         AutoMergingRetriever._check_valid_documents(documents)
-
-        async def _get_parent_doc(parent_id: str) -> Document:
-            # The Protocol does not declare the async methods; the helper runs the sync one in a thread.
-            parent_docs = await _call_with_async_fallback(
-                self.document_store, "filter_documents", filters={"field": "id", "operator": "==", "value": parent_id}
-            )
-            if len(parent_docs) != 1:
-                raise ValueError(f"Expected 1 parent document with id {parent_id}, found {len(parent_docs)}")
-
-            parent_doc = parent_docs[0]
-            if not parent_doc.meta.get("__children_ids"):
-                raise ValueError(f"Parent document with id {parent_id} does not have any children.")
-
-            return parent_doc
+        deduped_docs = _deduplicate_documents(documents)
+        rank_by_id = {doc.id: idx for idx, doc in enumerate(deduped_docs)}
 
         async def _try_merge_level(docs_to_merge: list[Document], docs_to_return: list[Document]) -> list[Document]:
-            parent_doc_id_to_child_docs: dict[str, list[Document]] = defaultdict(list)  # to group documents by parent
-            deepest_level = max((doc.meta.get("__level", 0) for doc in docs_to_merge), default=0)
-            pending_docs = []
+            pending_docs, parent_doc_id_to_child_docs = _partition_level_documents(docs_to_merge, docs_to_return)
 
-            for doc in docs_to_merge:
-                # Shorter branches can have shallower leaves whose siblings have not been merged yet.
-                if doc.meta.get("__level", 0) < deepest_level:
-                    pending_docs.append(doc)
-                elif doc.meta.get("__parent_id"):  # only docs that have parents
-                    parent_doc_id_to_child_docs[doc.meta["__parent_id"]].append(doc)
-                else:
-                    docs_to_return.append(doc)  # keep docs that have no parents
-
-            # Process each parent group
-            merged_docs = []
+            merged_docs: list[Document] = []
             for parent_doc_id, child_docs in parent_doc_id_to_child_docs.items():
-                parent_doc = await _get_parent_doc(parent_doc_id)
-
-                # Calculate merge score
-                score = len(child_docs) / len(parent_doc.meta["__children_ids"])
-                if score > self.threshold:
-                    merged_docs.append(parent_doc)  # Merge into parent
-                else:
-                    docs_to_return.extend(child_docs)  # Keep children separate
+                # The Protocol does not declare the async methods; the helper runs the sync one in a thread.
+                parent_docs = await _call_with_async_fallback(
+                    self.document_store,
+                    "filter_documents",
+                    filters={"field": "id", "operator": "==", "value": parent_doc_id},
+                )
+                parent_doc = _validate_parent_doc(parent_doc_id, parent_docs)
+                _apply_parent_merge(
+                    parent_doc=parent_doc,
+                    child_docs=child_docs,
+                    threshold=self.threshold,
+                    rank_by_id=rank_by_id,
+                    merged_docs=merged_docs,
+                    docs_to_return=docs_to_return,
+                )
 
             if not merged_docs and not pending_docs:
-                return docs_to_return
+                return _sort_returned_documents(docs_to_return, rank_by_id)
 
-            # Recursively try to merge the next level
             return await _try_merge_level(pending_docs + merged_docs, docs_to_return)
 
-        return {"documents": await _try_merge_level(_deduplicate_documents(documents), [])}
+        return {"documents": await _try_merge_level(deduped_docs, [])}
 
     def close(self) -> None:
         """

@@ -1,0 +1,5 @@
+---
+fixes:
+  - |
+    ``AutoMergingRetriever`` now assigns merged parent documents the highest ``score`` among their merged children and
+    keeps the returned documents ordered by relevance instead of appending unscored parents at the end.

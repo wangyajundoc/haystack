@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
@@ -367,3 +368,70 @@ class TestAutoMergingRetriever:
         result = retriever.run([leaf, leaf])
 
         assert [doc.id for doc in result["documents"]] == ["a"]
+
+    def test_run_preserves_parent_score_and_relevance_order(self, in_memory_doc_store):
+        text = "Alpha one. Alpha two. Alpha three. Alpha four. Beta one. Beta two. Beta three. Beta four."
+        docs = HierarchicalDocumentSplitter(block_sizes={8, 4, 2}, split_by="word").run([Document(content=text)])[
+            "documents"
+        ]
+        in_memory_doc_store.write_documents([d for d in docs if d.meta["__children_ids"]])
+        leaves = [d for d in docs if not d.meta["__children_ids"]]
+
+        hits = [replace(leaves[0], score=0.9), replace(leaves[2], score=0.6), replace(leaves[1], score=0.5)]
+        result = AutoMergingRetriever(in_memory_doc_store, threshold=0.5).run(hits)["documents"]
+
+        assert [(doc.content, doc.score) for doc in result] == [("Alpha one. Alpha two. ", 0.9), ("Alpha three. ", 0.6)]
+        # Stored parent documents in the DocumentStore must remain unmutated (score=None).
+        stored_parent = in_memory_doc_store.filter_documents({"field": "id", "operator": "==", "value": result[0].id})[
+            0
+        ]
+        assert stored_parent.score is None
+
+    def test_run_propagates_score_across_multi_level_merges(self, in_memory_doc_store):
+        text = "Alpha one. Alpha two. Alpha three. Alpha four. Beta one. Beta two. Beta three. Beta four."
+        docs = HierarchicalDocumentSplitter(block_sizes={8, 4, 2}, split_by="word").run([Document(content=text)])[
+            "documents"
+        ]
+        in_memory_doc_store.write_documents([d for d in docs if d.meta["__children_ids"]])
+        leaves = [d for d in docs if not d.meta["__children_ids"]]
+
+        # Beta leaf (0.7) is first, but Alpha's four leaves merge across two levels with max score 0.95.
+        hits = [
+            replace(leaves[4], score=0.7),
+            replace(leaves[0], score=0.4),
+            replace(leaves[1], score=0.95),
+            replace(leaves[2], score=0.6),
+            replace(leaves[3], score=0.5),
+        ]
+        result = AutoMergingRetriever(in_memory_doc_store, threshold=0.5).run(hits)["documents"]
+
+        assert [(doc.content, doc.score) for doc in result] == [
+            ("Alpha one. Alpha two. Alpha three. Alpha four. ", 0.95),
+            ("Beta one. ", 0.7),
+        ]
+
+    def test_run_preserves_earliest_child_position_for_unscored_and_tied_documents(self, in_memory_doc_store):
+        text = "Alpha one. Alpha two. Alpha three. Alpha four."
+        docs = HierarchicalDocumentSplitter(block_sizes={4, 2}, split_by="word").run([Document(content=text)])[
+            "documents"
+        ]
+        in_memory_doc_store.write_documents([d for d in docs if d.meta["__children_ids"]])
+        leaves = [d for d in docs if not d.meta["__children_ids"]]
+
+        retriever = AutoMergingRetriever(in_memory_doc_store, threshold=0.5)
+
+        # Unscored documents: merged parent stays at index 0 (earliest replaced leaf), not pushed after leaves[2].
+        unscored_result = retriever.run([leaves[0], leaves[2], leaves[1]])["documents"]
+        assert [(doc.content, doc.score) for doc in unscored_result] == [
+            ("Alpha one. Alpha two. ", None),
+            ("Alpha three. ", None),
+        ]
+
+        # Tied scores: earliest replaced leaf breaks the tie, and scored documents precede unscored ones.
+        tied_result = retriever.run([replace(leaves[0], score=0.8), replace(leaves[2], score=0.8), leaves[1]])[
+            "documents"
+        ]
+        assert [(doc.content, doc.score) for doc in tied_result] == [
+            ("Alpha one. Alpha two. ", 0.8),
+            ("Alpha three. ", 0.8),
+        ]

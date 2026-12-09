@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -308,3 +309,44 @@ class TestAutoMergingRetrieverAsync:
         retriever = AutoMergingRetriever(document_store=nonclosable_document_store)
         await retriever.close_async()
         assert nonclosable_document_store.mock_calls == []
+
+    @pytest.mark.asyncio
+    async def test_run_async_preserves_parent_score_and_relevance_order(self, in_memory_doc_store):
+        text = "Alpha one. Alpha two. Alpha three. Alpha four. Beta one. Beta two. Beta three. Beta four."
+        docs = HierarchicalDocumentSplitter(block_sizes={8, 4, 2}, split_by="word").run([Document(content=text)])[
+            "documents"
+        ]
+        in_memory_doc_store.write_documents([d for d in docs if d.meta["__children_ids"]])
+        leaves = [d for d in docs if not d.meta["__children_ids"]]
+
+        hits = [replace(leaves[0], score=0.9), replace(leaves[2], score=0.6), replace(leaves[1], score=0.5)]
+        result = (await AutoMergingRetriever(in_memory_doc_store, threshold=0.5).run_async(hits))["documents"]
+
+        assert [(doc.content, doc.score) for doc in result] == [("Alpha one. Alpha two. ", 0.9), ("Alpha three. ", 0.6)]
+        stored_parent = in_memory_doc_store.filter_documents({"field": "id", "operator": "==", "value": result[0].id})[
+            0
+        ]
+        assert stored_parent.score is None
+
+    @pytest.mark.asyncio
+    async def test_run_async_propagates_score_across_multi_level_merges(self, in_memory_doc_store):
+        text = "Alpha one. Alpha two. Alpha three. Alpha four. Beta one. Beta two. Beta three. Beta four."
+        docs = HierarchicalDocumentSplitter(block_sizes={8, 4, 2}, split_by="word").run([Document(content=text)])[
+            "documents"
+        ]
+        in_memory_doc_store.write_documents([d for d in docs if d.meta["__children_ids"]])
+        leaves = [d for d in docs if not d.meta["__children_ids"]]
+
+        hits = [
+            replace(leaves[4], score=0.7),
+            replace(leaves[0], score=0.4),
+            replace(leaves[1], score=0.95),
+            replace(leaves[2], score=0.6),
+            replace(leaves[3], score=0.5),
+        ]
+        result = (await AutoMergingRetriever(in_memory_doc_store, threshold=0.5).run_async(hits))["documents"]
+
+        assert [(doc.content, doc.score) for doc in result] == [
+            ("Alpha one. Alpha two. Alpha three. Alpha four. ", 0.95),
+            ("Beta one. ", 0.7),
+        ]
