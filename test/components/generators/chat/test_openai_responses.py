@@ -520,6 +520,89 @@ class TestRun:
         assert tool.parameters == {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
         # ...while the payload actually sent to the API still carries additionalProperties=False.
         assert api_args["tools"][0]["parameters"]["additionalProperties"] is False
+        assert api_args["tools"][0]["strict"] is False
+
+    def test_prepare_api_call_tools_strict_applies_recursive_schema_without_mutation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+
+        monkeypatch.setenv("OPENAI_API_KEY", "test-api-key")
+        parameters: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "address": {"type": "object", "properties": {"street": {"type": "string"}, "city": {"type": "string"}}},
+                "tags": {"type": "array", "items": {"type": "object", "properties": {"key": {"type": "string"}}}},
+                "pair": {
+                    "type": "array",
+                    "prefixItems": [{"type": "object", "properties": {"x": {"type": "integer"}}}],
+                    "items": False,
+                },
+                "metadata": {"$ref": "#/$defs/Meta"},
+                "option": {
+                    "anyOf": [{"type": "null"}, {"type": "object", "properties": {"flag": {"type": "boolean"}}}]
+                },
+            },
+            "$defs": {"Meta": {"type": "object", "properties": {"source": {"type": "string"}}}},
+            "required": ["name"],
+        }
+        tool = Tool(name="create_record", description="Create a record", parameters=parameters, function=print)
+
+        generator = OpenAIResponsesChatGenerator(tools_strict=True)
+        api_args = generator._prepare_api_call(messages=[ChatMessage.from_user("hi")], tools=[tool])
+
+        tool_def = api_args["tools"][0]
+        assert tool_def["strict"] is True
+        sent_params = tool_def["parameters"]
+        assert sent_params["additionalProperties"] is False
+        assert sent_params["required"] == ["name", "address", "tags", "pair", "metadata", "option"]
+        assert sent_params["properties"]["address"]["additionalProperties"] is False
+        assert sent_params["properties"]["address"]["required"] == ["street", "city"]
+        assert sent_params["properties"]["tags"]["items"]["additionalProperties"] is False
+        assert sent_params["properties"]["tags"]["items"]["required"] == ["key"]
+        assert sent_params["properties"]["pair"]["prefixItems"][0]["additionalProperties"] is False
+        assert sent_params["properties"]["pair"]["prefixItems"][0]["required"] == ["x"]
+        assert sent_params["properties"]["pair"]["items"] is False
+        assert sent_params["$defs"]["Meta"]["additionalProperties"] is False
+        assert sent_params["$defs"]["Meta"]["required"] == ["source"]
+        assert sent_params["properties"]["option"]["anyOf"][1]["additionalProperties"] is False
+        assert sent_params["properties"]["option"]["anyOf"][1]["required"] == ["flag"]
+
+        # Original tool schema must not be mutated at any nesting depth.
+        assert "additionalProperties" not in tool.parameters
+        assert tool.parameters["required"] == ["name"]
+        assert "additionalProperties" not in tool.parameters["properties"]["address"]
+        assert "required" not in tool.parameters["properties"]["address"]
+        assert "additionalProperties" not in tool.parameters["$defs"]["Meta"]
+
+    def test_prepare_api_call_tools_strict_runtime_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+
+        monkeypatch.setenv("OPENAI_API_KEY", "test-api-key")
+        parameters: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string"},
+                "nested": {"type": "object", "properties": {"unit": {"type": "string"}}},
+            },
+            "required": ["city"],
+        }
+        tool = Tool(name="weather", description="get the weather", parameters=parameters, function=print)
+
+        generator = OpenAIResponsesChatGenerator(tools_strict=False)
+        strict_args = generator._prepare_api_call(
+            messages=[ChatMessage.from_user("hi")], tools=[tool], tools_strict=True
+        )
+        assert strict_args["tools"][0]["strict"] is True
+        assert strict_args["tools"][0]["parameters"]["required"] == ["city", "nested"]
+        assert strict_args["tools"][0]["parameters"]["properties"]["nested"]["additionalProperties"] is False
+        assert strict_args["tools"][0]["parameters"]["properties"]["nested"]["required"] == ["unit"]
+
+        non_strict_args = generator._prepare_api_call(
+            messages=[ChatMessage.from_user("hi")], tools=[tool], tools_strict=False
+        )
+        assert non_strict_args["tools"][0]["strict"] is False
+        assert non_strict_args["tools"][0]["parameters"]["required"] == ["city"]
+        assert "additionalProperties" not in non_strict_args["tools"][0]["parameters"]["properties"]["nested"]
 
     def test_run_with_wrong_model(self) -> None:
 

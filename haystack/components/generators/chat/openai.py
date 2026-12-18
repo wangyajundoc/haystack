@@ -686,8 +686,9 @@ def _make_schema_strict(schema: dict[str, Any]) -> dict[str, Any]:
     Recursively transform a JSON schema to be OpenAI strict-mode compliant.
 
     Sets `additionalProperties: false` on all objects and ensures every defined
-    property is listed in `required`. Walks into nested properties, `$defs`,
-    array `items`, and `anyOf`/`oneOf`/`allOf` combinators.
+    property is listed in `required`. Walks into nested properties, `$defs` /
+    `definitions`, array `items` / `prefixItems`, and `anyOf`/`oneOf`/`allOf`
+    combinators.
 
     See https://platform.openai.com/docs/guides/structured-outputs#supported-schemas
     """
@@ -695,21 +696,31 @@ def _make_schema_strict(schema: dict[str, Any]) -> dict[str, Any]:
 
     schema_type = schema.get("type")
 
-    if schema_type == "object" or "properties" in schema:
+    if schema_type == "object" or (isinstance(schema_type, list) and "object" in schema_type) or "properties" in schema:
         schema["additionalProperties"] = False
         if "properties" in schema:
             schema["required"] = list(schema["properties"].keys())
             schema["properties"] = {k: _make_schema_strict(v) for k, v in schema["properties"].items()}
 
     if "items" in schema:
-        schema["items"] = _make_schema_strict(schema["items"])
+        items = schema["items"]
+        if isinstance(items, dict):
+            schema["items"] = _make_schema_strict(items)
+        elif isinstance(items, list):
+            schema["items"] = [_make_schema_strict(s) if isinstance(s, dict) else s for s in items]
 
-    if "$defs" in schema:
-        schema["$defs"] = {k: _make_schema_strict(v) for k, v in schema["$defs"].items()}
+    if "prefixItems" in schema and isinstance(schema["prefixItems"], list):
+        schema["prefixItems"] = [_make_schema_strict(s) if isinstance(s, dict) else s for s in schema["prefixItems"]]
+
+    for defs_key in ("$defs", "definitions"):
+        if defs_key in schema and isinstance(schema[defs_key], dict):
+            schema[defs_key] = {
+                k: _make_schema_strict(v) if isinstance(v, dict) else v for k, v in schema[defs_key].items()
+            }
 
     for combinator in ("anyOf", "oneOf", "allOf"):
-        if combinator in schema:
-            schema[combinator] = [_make_schema_strict(s) for s in schema[combinator]]
+        if combinator in schema and isinstance(schema[combinator], list):
+            schema[combinator] = [_make_schema_strict(s) if isinstance(s, dict) else s for s in schema[combinator]]
 
     return schema
 

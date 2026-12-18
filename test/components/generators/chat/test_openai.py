@@ -2365,6 +2365,68 @@ class TestMakeSchemaStrict:
             "required": ["messages", "config"],
         }
 
+    def test_prefix_items_definitions_boolean_items_and_nullable_object(self) -> None:
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "pair": {
+                    "type": "array",
+                    "prefixItems": [{"type": "object", "properties": {"id": {"type": "integer"}}}, {"type": "string"}],
+                    "items": False,
+                },
+                "legacy_tuple": {
+                    "type": "array",
+                    "items": [{"type": "object", "properties": {"k": {"type": "string"}}}],
+                },
+                "extra": {"type": ["object", "null"]},
+                "ref_item": {"$ref": "#/definitions/Item"},
+            },
+            "definitions": {"Item": {"type": "object", "properties": {"label": {"type": "string"}}}},
+        }
+        result = _make_schema_strict(schema)
+        assert result == {
+            "type": "object",
+            "properties": {
+                "pair": {
+                    "type": "array",
+                    "prefixItems": [
+                        {
+                            "type": "object",
+                            "properties": {"id": {"type": "integer"}},
+                            "additionalProperties": False,
+                            "required": ["id"],
+                        },
+                        {"type": "string"},
+                    ],
+                    "items": False,
+                },
+                "legacy_tuple": {
+                    "type": "array",
+                    "items": [
+                        {
+                            "type": "object",
+                            "properties": {"k": {"type": "string"}},
+                            "additionalProperties": False,
+                            "required": ["k"],
+                        }
+                    ],
+                },
+                "extra": {"type": ["object", "null"], "additionalProperties": False},
+                "ref_item": {"$ref": "#/definitions/Item"},
+            },
+            "definitions": {
+                "Item": {
+                    "type": "object",
+                    "properties": {"label": {"type": "string"}},
+                    "additionalProperties": False,
+                    "required": ["label"],
+                }
+            },
+            "additionalProperties": False,
+            "required": ["pair", "legacy_tuple", "extra", "ref_item"],
+        }
+
     def test_prepare_api_call_strict_nested_tool(self) -> None:
 
         nested_tool = Tool(

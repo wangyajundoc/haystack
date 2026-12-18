@@ -1,0 +1,6 @@
+---
+fixes:
+  - |
+    ``OpenAIResponsesChatGenerator`` now applies recursive strict-mode schema constraints when ``tools_strict=True``,
+    matching ``OpenAIChatGenerator`` so tools with nested objects, optional parameters, array items, ``prefixItems``,
+    ``$defs``/``definitions``, or combinators work with the OpenAI Responses API strict mode.
